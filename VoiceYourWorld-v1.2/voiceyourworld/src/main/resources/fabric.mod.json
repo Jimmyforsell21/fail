@@ -1,0 +1,23 @@
+{
+	"schemaVersion": 1,
+	"id": "voiceyourworld",
+	"version": "${version}",
+	"name": "Voice Your World",
+	"description": "The world is silent until you and your friends record every sound yourselves. Whoever records a sound first keeps it.",
+	"authors": ["You"],
+	"license": "MIT",
+	"environment": "*",
+	"entrypoints": {
+		"main": ["voiceyourworld.VoiceYourWorld"],
+		"client": ["voiceyourworld.client.VoiceYourWorldClient"]
+	},
+	"mixins": [
+		{ "config": "voiceyourworld.client.mixins.json", "environment": "client" }
+	],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.4",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}
