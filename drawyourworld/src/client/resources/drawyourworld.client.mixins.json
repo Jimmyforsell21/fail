@@ -1,0 +1,7 @@
+{
+	"required": true,
+	"package": "drawyourworld.client.mixin",
+	"compatibilityLevel": "JAVA_25",
+	"client": ["AnimationStateMixin", "BlockColorsMixin", "SpriteContentsMixin", "TextureAtlasMixin"],
+	"injectors": { "defaultRequire": 1 }
+}
