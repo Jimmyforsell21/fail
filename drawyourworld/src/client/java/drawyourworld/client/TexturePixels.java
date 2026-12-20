@@ -1,8 +1,8 @@
 package drawyourworld.client;
 
-import drawyourworld.PaintStore;
+import drawyourworld.Picture;
 
-/** Works out what a block texture should look like. Has no Minecraft code, so it can be tested alone. */
+/** Works out what a texture should look like. Has no Minecraft code, so it can be tested alone. */
 public final class TexturePixels {
 	/** A game texture as it was before the mod changed it. Animated textures hold several frames in one image. */
 	public record Original(int imageWidth, int imageHeight, int frameWidth, int frameHeight, int[] pixels, boolean seeThrough) { }
@@ -10,19 +10,26 @@ public final class TexturePixels {
 	private TexturePixels() { }
 
 	/** The whole image: the drawing if there is one, otherwise white with the original see-through parts. */
-	public static int[] compose(Original original, int[] drawing, boolean hidden) {
+	public static int[] compose(Original original, Picture drawing, boolean hidden, boolean repeated) {
 		int[] out = new int[original.pixels.length];
 		if (hidden) return out;
+		int tileWidth = repeated ? original.frameWidth / 2 : original.frameWidth;
+		int tileHeight = repeated ? original.frameHeight / 2 : original.frameHeight;
 		for (int y = 0; y < original.imageHeight; y++) {
 			for (int x = 0; x < original.imageWidth; x++) {
 				int i = y * original.imageWidth + x;
 				if (drawing == null) {
 					out[i] = original.pixels[i] & 0xFF000000 | 0xFFFFFF;
 				} else {
-					int dx = x % original.frameWidth * PaintStore.SIZE / original.frameWidth;
-					int dy = y % original.frameHeight * PaintStore.SIZE / original.frameHeight;
-					int color = drawing[dy * PaintStore.SIZE + dx];
-					out[i] = original.seeThrough ? color : color | 0xFF000000;
+					int color = drawing.at(x % original.frameWidth % tileWidth, y % original.frameHeight % tileHeight, tileWidth, tileHeight);
+					int alpha = original.pixels[i] >>> 24;
+					if (!original.seeThrough) {
+						color |= 0xFF000000;
+					} else if (color >>> 24 != 0 && alpha != 0 && alpha != 255) {
+						// Things like water, ice and slime stay partly see-through where they are painted.
+						color = color & 0xFFFFFF | alpha << 24;
+					}
+					out[i] = color;
 				}
 			}
 		}
@@ -37,15 +44,10 @@ public final class TexturePixels {
 		return out;
 	}
 
-	/** Scales a frame to 16x16 for the paint screen. */
-	public static int[] toCanvas(Original original, int[] frame) {
-		int[] out = new int[PaintStore.PIXELS];
-		for (int y = 0; y < PaintStore.SIZE; y++) {
-			for (int x = 0; x < PaintStore.SIZE; x++) {
-				out[y * PaintStore.SIZE + x] = frame[y * original.frameHeight / PaintStore.SIZE * original.frameWidth
-						+ x * original.frameWidth / PaintStore.SIZE];
-			}
-		}
+	/** Doubles a 16x16 texture, so there is room for a 32x32 drawing. It looks the same as before. */
+	public static int[] enlarge(int[] src, int width, int height, int times) {
+		int[] out = new int[width * times * height * times];
+		for (int i = 0; i < out.length; i++) out[i] = src[i / (width * times) / times * width + i % (width * times) / times];
 		return out;
 	}
 

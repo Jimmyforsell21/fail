@@ -13,12 +13,15 @@ import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Mob;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.storage.LevelResource;
 
 import net.fabricmc.api.ModInitializer;
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
@@ -46,11 +49,19 @@ public class DrawYourWorld implements ModInitializer {
 		ServerPlayConnectionEvents.JOIN.register((listener, sender, server) -> {
 			ServerPlayer player = listener.player;
 			send(player, new Payloads.Start(new ArrayList<>(store.unlocked)));
-			store.paints.forEach((texture, pixels) -> send(player, new Payloads.Painted(texture, pixels)));
+			store.paints.forEach((texture, picture) -> send(player, new Payloads.Painted(texture, picture)));
 		});
 
 		PlayerBlockBreakEvents.AFTER.register((level, player, pos, state, blockEntity) -> {
-			if (player instanceof ServerPlayer serverPlayer) unlock(serverPlayer, state.getBlock());
+			if (player instanceof ServerPlayer serverPlayer) unlock(serverPlayer, blockKey(state.getBlock()), -1);
+		});
+
+		ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
+			if (entity instanceof Mob && source.getEntity() instanceof ServerPlayer player) {
+				String key = PaintRules.MOB + BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType());
+				// Sent every time, because the next one may have a different look (such as a cold-biome cow).
+				if (!unlock(player, key, entity.getId())) send(player, new Payloads.Unlock(key, true, entity.getId()));
+			}
 		});
 
 		ServerTickEvents.END_SERVER_TICK.register(server -> {
@@ -66,33 +77,45 @@ public class DrawYourWorld implements ModInitializer {
 	}
 
 	private void checkInventory(ServerPlayer player) {
+		if (player.isInWater()) unlock(player, PaintRules.WATER, -1);
 		var inventory = player.getInventory();
 		for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
 			ItemStack stack = inventory.getItem(slot);
-			if (!stack.isEmpty() && stack.getItem() instanceof BlockItem item) unlock(player, item.getBlock());
+			if (stack.isEmpty()) continue;
+			String key = stack.getItem() instanceof BlockItem item ? blockKey(item.getBlock())
+					: PaintRules.ITEM + BuiltInRegistries.ITEM.getKey(stack.getItem());
+			unlock(player, key, -1);
+			if (stack.getItem() == Items.WATER_BUCKET) unlock(player, PaintRules.WATER, -1);
+			if (stack.getItem() == Items.LAVA_BUCKET) unlock(player, PaintRules.LAVA, -1);
 		}
 	}
 
-	private void unlock(ServerPlayer player, Block block) {
-		String id = BuiltInRegistries.BLOCK.getKey(block).toString();
-		if (!store.unlocked.add(id)) return;
+	private static String blockKey(Block block) {
+		return BuiltInRegistries.BLOCK.getKey(block).toString();
+	}
+
+	/** Returns false if it was already found. */
+	private boolean unlock(ServerPlayer player, String key, int entity) {
+		if (!store.unlocked.add(key)) return false;
 		store.dirty = true;
 		for (ServerPlayer other : player.level().getServer().getPlayerList().getPlayers()) {
-			send(other, new Payloads.Unlock(id, other == player));
+			send(other, new Payloads.Unlock(key, other == player, entity));
 		}
+		return true;
 	}
 
 	private void receive(ServerPlayer player, Payloads.Submit payload) {
-		if (!store.unlocked.contains(payload.block())) return;
+		Picture picture = payload.picture();
 		Identifier texture = Identifier.tryParse(payload.texture());
-		if (texture == null || !PaintRules.isBlockTexture(texture.getPath())) return;
+		if (!store.unlocked.contains(payload.found()) || texture == null) return;
+		if (!PaintRules.mayPaint(payload.found(), texture.getPath(), picture.width(), picture.height())) return;
 		String id = texture.toString();
 		if (!store.paints.containsKey(id) && store.paints.size() >= PaintStore.MAX_PAINTS) return;
 
-		store.paints.put(id, payload.pixels());
+		store.paints.put(id, picture);
 		store.dirty = true;
 		for (ServerPlayer other : player.level().getServer().getPlayerList().getPlayers()) {
-			send(other, new Payloads.Painted(id, payload.pixels()));
+			send(other, new Payloads.Painted(id, picture));
 		}
 	}
 

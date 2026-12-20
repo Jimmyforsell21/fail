@@ -21,6 +21,6 @@ abstract class TextureAtlasMixin {
 
 	@Inject(method = "upload", at = @At("RETURN"))
 	private void drawyourworld$afterUpload(SpriteLoader.Preparations preparations, CallbackInfo ci) {
-		if (this.location.equals(TextureAtlas.LOCATION_BLOCKS)) WorldPaint.onAtlasRebuilt();
+		if (this.location.equals(TextureAtlas.LOCATION_BLOCKS) || this.location.equals(TextureAtlas.LOCATION_ITEMS)) WorldPaint.onAtlasRebuilt();
 	}
 }

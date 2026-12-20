@@ -3,7 +3,7 @@
 	"id": "drawyourworld",
 	"version": "${version}",
 	"name": "Draw Your World",
-	"description": "Every block starts out white. Find a block, then paint it yourself on a 3D cube.",
+	"description": "Every block starts out white. Find blocks, items, mobs, water and lava, then paint them yourself in 3D.",
 	"authors": ["You"],
 	"license": "MIT",
 	"environment": "*",

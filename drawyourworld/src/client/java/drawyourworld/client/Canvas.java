@@ -7,26 +7,29 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 
-import drawyourworld.PaintStore;
+import drawyourworld.Picture;
 
 /** The pictures being drawn, with the tools and undo. Has no Minecraft code, so it can be tested alone. */
 public final class Canvas {
-	private static final int SIZE = PaintStore.SIZE;
 	private static final int MAX_UNDO = 40;
 
-	private record Change(String texture, int[] before) { }
+	private record Change(String texture, Picture before) { }
 
-	private final Map<String, int[]> pictures = new LinkedHashMap<>();
+	private final Map<String, Picture> pictures = new LinkedHashMap<>();
 	private final Map<String, Boolean> seeThrough = new LinkedHashMap<>();
 	private final Deque<Change> undo = new ArrayDeque<>();
 	private final Set<String> changed = new LinkedHashSet<>();
 
-	public void add(String texture, int[] pixels, boolean canBeSeeThrough) {
-		pictures.put(texture, pixels.clone());
+	private static Picture copy(Picture picture) {
+		return new Picture(picture.width(), picture.height(), picture.pixels().clone());
+	}
+
+	public void add(String texture, Picture picture, boolean canBeSeeThrough) {
+		pictures.put(texture, copy(picture));
 		seeThrough.put(texture, canBeSeeThrough);
 	}
 
-	public int[] get(String texture) {
+	public Picture get(String texture) {
 		return pictures.get(texture);
 	}
 
@@ -40,7 +43,7 @@ public final class Canvas {
 
 	/** Call once at the start of each stroke, so one undo removes the whole stroke. */
 	public void beginStroke(String texture) {
-		undo.push(new Change(texture, pictures.get(texture).clone()));
+		undo.push(new Change(texture, copy(pictures.get(texture))));
 		if (undo.size() > MAX_UNDO) undo.removeLast();
 		changed.add(texture);
 	}
@@ -53,22 +56,24 @@ public final class Canvas {
 		}
 	}
 
-	public void dab(String texture, int x, int y, int brush, int color) {
-		int[] picture = pictures.get(texture);
+	/** {@code area} is the part of the picture that may change: {x, y, width, height}. */
+	public void dab(String texture, int x, int y, int brush, int color, int[] area) {
+		Picture picture = pictures.get(texture);
+		int width = picture.width();
 		int start = -(brush - 1) / 2;
 		for (int dy = start; dy < start + brush; dy++) {
 			for (int dx = start; dx < start + brush; dx++) {
 				int px = x + dx, py = y + dy;
-				if (px >= 0 && py >= 0 && px < SIZE && py < SIZE) picture[py * SIZE + px] = color;
+				if (px >= area[0] && py >= area[1] && px < area[0] + area[2] && py < area[1] + area[3]) picture.pixels()[py * width + px] = color;
 			}
 		}
 	}
 
-	public void line(String texture, int x0, int y0, int x1, int y1, int brush, int color) {
+	public void line(String texture, int x0, int y0, int x1, int y1, int brush, int color, int[] area) {
 		int steps = Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0));
 		for (int i = 0; i <= steps; i++) {
 			float t = steps == 0 ? 0 : (float) i / steps;
-			dab(texture, Math.round(x0 + (x1 - x0) * t), Math.round(y0 + (y1 - y0) * t), brush, color);
+			dab(texture, Math.round(x0 + (x1 - x0) * t), Math.round(y0 + (y1 - y0) * t), brush, color, area);
 		}
 	}
 
@@ -77,21 +82,23 @@ public final class Canvas {
 		return seeThrough.get(texture) ? 0 : 0xFFFFFFFF;
 	}
 
-	public void fill(String texture, int x, int y, int color) {
-		int[] picture = pictures.get(texture);
-		int from = picture[y * SIZE + x];
+	/** Fills the patch of matching color, staying inside the area. */
+	public void fill(String texture, int x, int y, int color, int[] area) {
+		int[] picture = pictures.get(texture).pixels();
+		int width = pictures.get(texture).width();
+		int from = picture[y * width + x];
 		if (from == color) return;
 		Deque<Integer> todo = new ArrayDeque<>();
-		todo.push(y * SIZE + x);
+		todo.push(y * width + x);
 		while (!todo.isEmpty()) {
 			int i = todo.pop();
 			if (picture[i] != from) continue;
 			picture[i] = color;
-			int px = i % SIZE, py = i / SIZE;
-			if (px > 0) todo.push(i - 1);
-			if (px < SIZE - 1) todo.push(i + 1);
-			if (py > 0) todo.push(i - SIZE);
-			if (py < SIZE - 1) todo.push(i + SIZE);
+			int px = i % width, py = i / width;
+			if (px > area[0]) todo.push(i - 1);
+			if (px < area[0] + area[2] - 1) todo.push(i + 1);
+			if (py > area[1]) todo.push(i - width);
+			if (py < area[1] + area[3] - 1) todo.push(i + width);
 		}
 	}
 

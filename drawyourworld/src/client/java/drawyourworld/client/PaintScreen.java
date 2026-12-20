@@ -1,6 +1,8 @@
 package drawyourworld.client;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
@@ -16,11 +18,13 @@ import net.minecraft.resources.Identifier;
 
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 
-import drawyourworld.PaintStore;
 import drawyourworld.Payloads;
+import drawyourworld.Picture;
 
 public class PaintScreen extends Screen {
-	private static final int SIZE = PaintStore.SIZE;
+	/** Shapes with more pixels than this are drawn a row at a time, to keep the game fast. */
+	private static final int MAX_CELLS = 9000;
+	private static final int[] BRUSHES = {1, 2, 3, 4, 6, 8};
 	private static final int LEFT = 8, TOP = 24;
 	private static final int WHEEL = 42;
 	private static final int BAR_Y = TOP + WHEEL * 2 + 6, BAR_H = 10;
@@ -34,29 +38,25 @@ public class PaintScreen extends Screen {
 
 	private enum Drag { NONE, PAINT, TURN, WHEEL, BAR }
 
-	private final String block;
-	private final BlockTextures textures;
+	private final PaintJob job;
+	private final int waiting;
+	private final Runnable skipAll;
 	private final Canvas canvas = new Canvas();
-	private final CubeView cube = new CubeView();
 
 	private Tool tool = Tool.BRUSH;
 	private Drag drag = Drag.NONE;
 	private int brush = 1;
 	private int page;
 	private float hue = 0.3f, saturation = 0.6f, brightness = 1;
-	private int[] last;
+	private Shape.Hit last;
 
-	public PaintScreen(String block, Component name, BlockTextures textures) {
-		super(name);
-		this.block = block;
-		this.textures = textures;
-		for (Identifier[] sides : textures.pages()) {
-			for (Identifier side : sides) {
-				if (canvas.get(side.toString()) == null) {
-					canvas.add(side.toString(), WorldPaint.canvasFor(side), WorldPaint.original(side).seeThrough());
-				}
-			}
-		}
+	/** @param waiting how many more things are waiting to be painted after this one */
+	public PaintScreen(PaintJob job, int waiting, Runnable skipAll) {
+		super(job.name());
+		this.job = job;
+		this.waiting = waiting;
+		this.skipAll = skipAll;
+		job.pictures().forEach((texture, picture) -> canvas.add(texture, picture, job.seeThrough().contains(texture)));
 	}
 
 	@Override
@@ -70,15 +70,21 @@ public class PaintScreen extends Screen {
 			y += 20;
 		}
 		button("Size: " + brush, TOOLS_X, y, TOOLS_W, () -> {
-			brush = brush % 4 + 1;
+			brush = BRUSHES[(Arrays.binarySearch(BRUSHES, brush) + 1) % BRUSHES.length];
 			rebuildWidgets();
 		});
 		button("Undo", TOOLS_X, y + 20, TOOLS_W, canvas::undo);
+		if (waiting > 0) {
+			button("Skip all " + (waiting + 1), LEFT, height - 24, 80, () -> {
+				skipAll.run();
+				onClose();
+			});
+		}
 
 		int bottom = height - 24;
 		button("Done", width - 68, bottom, 60, this::finish);
 		button("Later", width - 132, bottom, 60, this::onClose);
-		int pages = textures.pages().size();
+		int pages = job.pages().size();
 		if (pages > 1) {
 			button("Part " + (page + 1) + "/" + pages, width - 206, bottom, 70, () -> {
 				page = (page + 1) % pages;
@@ -98,9 +104,9 @@ public class PaintScreen extends Screen {
 
 	private void finish() {
 		for (String texture : canvas.textures()) {
-			// Also sends untouched sides the first time, so a block left white counts as finished.
-			if (canvas.changed().contains(texture) || !WorldPaint.isDrawn(Identifier.parse(texture))) {
-				ClientPlayNetworking.send(new Payloads.Submit(block, texture, canvas.get(texture)));
+			// Also sends untouched pictures the first time, so something left white counts as finished.
+			if (canvas.changed().contains(texture) || !PaintJob.isDrawn(Identifier.parse(texture))) {
+				ClientPlayNetworking.send(new Payloads.Submit(job.key(), texture, canvas.get(texture)));
 			}
 		}
 		onClose();
@@ -114,16 +120,16 @@ public class PaintScreen extends Screen {
 		return (TOP + height - 44) / 2f;
 	}
 
-	private float cubeScale() {
+	private Shape shape() {
+		return job.pages().get(page);
+	}
+
+	private float shapeScale() {
 		return Math.max(20, Math.min(width - 8 - VIEW_X, height - 44 - TOP) / 1.75f);
 	}
 
-	private int[] pick(double x, double y) {
-		return cube.pick(x, y, centerX(), centerY(), cubeScale(), SIZE);
-	}
-
-	private String texture(int face) {
-		return textures.pages().get(page)[face].toString();
+	private Shape.Hit pick(double x, double y) {
+		return shape().pick(x, y, centerX(), centerY(), shapeScale());
 	}
 
 	private int color() {
@@ -137,11 +143,11 @@ public class PaintScreen extends Screen {
 		drawColors(graphics);
 
 		graphics.fill(VIEW_X, TOP, width - 8, height - 44, 0x60101830);
-		int[] hover = pick(graphics.mouseX(), graphics.mouseY());
-		for (int face = 0; face < 6; face++) drawFace(graphics, face, hover);
+		Shape.Hit hover = pick(graphics.mouseX(), graphics.mouseY());
+		drawShape(graphics, hover);
 
-		String hint = hover == null ? "Click to paint - drag outside the cube to turn it"
-				: CubeView.NAMES[hover[0]] + " - " + (hover[1] + 1) + ", " + (hover[2] + 1);
+		String hint = hover == null ? "Drag outside it to turn it"
+				: hover.quad().label() + " - " + (hover.x() + 1) + ", " + (hover.y() + 1);
 		graphics.centeredText(font, hint, (int) centerX(), height - 38, 0xFFFFFFFF);
 	}
 
@@ -174,34 +180,70 @@ public class PaintScreen extends Screen {
 		}
 	}
 
-	private void drawFace(GuiGraphicsExtractor graphics, int face, int[] hover) {
-		float[] m = cube.project(face, centerX(), centerY(), cubeScale(), SIZE);
-		if (m == null) return;
-		int[] pixels = canvas.get(texture(face));
-		float shade = CubeView.shade(face);
-		graphics.pose().pushMatrix();
-		graphics.pose().mul(new Matrix3x2f(m[0], m[1], m[2], m[3], m[4], m[5]));
-		// A solid layer underneath, so no background shows through between pixels.
-		graphics.fill(0, 0, SIZE, SIZE, shown(pixels, 0, 0, shade));
-		for (int y = 0; y < SIZE; y++) {
-			for (int x = 0; x < SIZE; ) {
-				int color = shown(pixels, x, y, shade);
-				int end = x + 1;
-				while (end < SIZE && shown(pixels, end, y, shade) == color) end++;
-				graphics.fill(x, y, end, y + 1, color);
-				x = end;
+	/** One pixel of a side, with how close it is to the viewer. */
+	private record Cell(Shape.Placed placed, int x, int y, float depth) { }
+
+	private void drawShape(GuiGraphicsExtractor graphics, Shape.Hit hover) {
+		List<Shape.Placed> sides = shape().place(centerX(), centerY(), shapeScale());
+		int cells = sides.stream().mapToInt(side -> side.quad().width() * side.quad().height()).sum();
+		if (shape().simple || cells > MAX_CELLS) {
+			sides.sort(Comparator.comparingDouble(side -> side.depthAt(side.quad().width() / 2f, side.quad().height() / 2f)));
+			for (Shape.Placed side : sides) drawSide(graphics, side, hover);
+			return;
+		}
+		// Mobs have parts in front of other parts, so draw every pixel from the furthest to the closest.
+		List<Cell> all = new ArrayList<>(cells);
+		for (Shape.Placed side : sides) {
+			for (int y = 0; y < side.quad().height(); y++) {
+				for (int x = 0; x < side.quad().width(); x++) all.add(new Cell(side, x, y, side.depthAt(x + 0.5f, y + 0.5f)));
 			}
 		}
-		if (hover != null && hover[0] == face) {
-			graphics.fill(hover[1], hover[2], hover[1] + 1, hover[2] + 1, 0x80000000);
+		all.sort(Comparator.comparingDouble(Cell::depth));
+		for (Cell cell : all) {
+			int color = shown(cell.placed, cell.x, cell.y, hover);
+			if (color == 0) continue;
+			enter(graphics, cell.placed);
+			graphics.fill(cell.x, cell.y, cell.x + 1, cell.y + 1, color);
+			graphics.pose().popMatrix();
+		}
+	}
+
+	private static void enter(GuiGraphicsExtractor graphics, Shape.Placed side) {
+		float[] m = side.m();
+		graphics.pose().pushMatrix();
+		graphics.pose().mul(new Matrix3x2f(m[0], m[1], m[2], m[3], m[4], m[5]));
+	}
+
+	private void drawSide(GuiGraphicsExtractor graphics, Shape.Placed side, Shape.Hit hover) {
+		int width = side.quad().width(), height = side.quad().height();
+		enter(graphics, side);
+		// A solid layer underneath, so no background shows through between pixels.
+		if (shape().simple) graphics.fill(0, 0, width, height, shown(side, 0, 0, null));
+		for (int y = 0; y < height; y++) {
+			for (int x = 0; x < width; ) {
+				int color = shown(side, x, y, hover);
+				int end = x + 1;
+				while (end < width && shown(side, end, y, hover) == color) end++;
+				if (color != 0) graphics.fill(x, y, end, y + 1, color);
+				x = end;
+			}
 		}
 		graphics.pose().popMatrix();
 	}
 
-	/** See-through pixels are shown as a grey checkerboard. */
-	private static int shown(int[] pixels, int x, int y, float shade) {
-		int color = pixels[y * SIZE + x];
-		if (color >>> 24 < 26) color = (x + y) % 2 == 0 ? 0xFF8A8F9C : 0xFF70757F;
+	/** The shaded color of a pixel. Clear pixels are a grey checkerboard on blocks and items, and nothing on mobs. */
+	private int shown(Shape.Placed side, int x, int y, Shape.Hit hover) {
+		Shape.Quad quad = side.quad();
+		Picture picture = canvas.get(quad.texture());
+		int px = quad.x() + side.column(x), py = quad.y() + y;
+		int color = picture.pixels()[Math.floorMod(py, picture.height()) * picture.width() + Math.floorMod(px, picture.width())];
+		float shade = quad.shade();
+		if (hover != null && hover.quad() == quad && hover.x() == px && hover.y() == py) {
+			shade *= 0.5f;
+		} else if (color >>> 24 < 26 && !shape().simple) {
+			return 0;
+		}
+		if (color >>> 24 < 26) color = (px + py) % 2 == 0 ? 0xFF8A8F9C : 0xFF70757F;
 		int r = (int) ((color >> 16 & 255) * shade), g = (int) ((color >> 8 & 255) * shade), b = (int) ((color & 255) * shade);
 		return 0xFF000000 | r << 16 | g << 8 | b;
 	}
@@ -224,22 +266,25 @@ public class PaintScreen extends Screen {
 			setColor(RECENTS.get((int) (x - LEFT) / RECENT));
 			return true;
 		} else if (x >= VIEW_X) {
-			int[] hit = pick(x, y);
+			Shape.Hit hit = pick(x, y);
 			if (hit == null) {
 				drag = Drag.TURN;
 				return true;
 			}
+			String texture = hit.quad().texture();
+			Picture picture = canvas.get(texture);
+			int px = Math.floorMod(hit.x(), picture.width()), py = Math.floorMod(hit.y(), picture.height());
 			if (tool == Tool.PICKER) {
-				int picked = canvas.get(texture(hit[0]))[hit[2] * SIZE + hit[1]];
+				int picked = picture.pixels()[py * picture.width() + px];
 				if (picked >>> 24 != 0) setColor(picked);
 				tool = Tool.BRUSH;
 				rebuildWidgets();
 				return true;
 			}
-			canvas.beginStroke(texture(hit[0]));
+			canvas.beginStroke(texture);
 			if (tool != Tool.ERASER) remember(color());
 			if (tool == Tool.FILL) {
-				canvas.fill(texture(hit[0]), hit[1], hit[2], color());
+				canvas.fill(texture, px, py, color(), area(hit.quad(), picture));
 				return true;
 			}
 			drag = Drag.PAINT;
@@ -254,7 +299,7 @@ public class PaintScreen extends Screen {
 	public boolean mouseDragged(MouseButtonEvent event, double dx, double dy) {
 		if (drag == Drag.NONE) return super.mouseDragged(event, dx, dy);
 		if (drag == Drag.TURN) {
-			cube.turn(dx, dy);
+			shape().turn(dx, dy);
 		} else {
 			dragTo(event.x(), event.y());
 		}
@@ -278,21 +323,28 @@ public class PaintScreen extends Screen {
 			}
 			case BAR -> brightness = (float) Math.max(0, Math.min(1, (x - LEFT) / (WHEEL * 2 - 2)));
 			case PAINT -> {
-				int[] hit = pick(x, y);
+				Shape.Hit hit = pick(x, y);
 				if (hit == null) {
 					last = null;
 					return;
 				}
-				String texture = texture(hit[0]);
-				boolean sameFace = last != null && last[0] == hit[0];
-				// Dragging onto another side starts a new undo step for that side's picture.
-				if (last != null && !texture(last[0]).equals(texture)) canvas.beginStroke(texture);
+				String texture = hit.quad().texture();
+				boolean sameSide = last != null && last.quad() == hit.quad();
+				// Dragging onto a side with a different picture starts a new undo step.
+				if (last != null && !last.quad().texture().equals(texture)) canvas.beginStroke(texture);
 				int color = tool == Tool.ERASER ? canvas.eraserColor(texture) : color();
-				canvas.line(texture, sameFace ? last[1] : hit[1], sameFace ? last[2] : hit[2], hit[1], hit[2], brush, color);
+				Shape.Hit from = sameSide ? last : hit;
+				canvas.line(texture, from.x(), from.y(), hit.x(), hit.y(), brush, color, area(hit.quad(), canvas.get(texture)));
 				last = hit;
 			}
 			default -> { }
 		}
+	}
+
+	/** The part of the picture that one side uses, so big brushes do not spill onto other parts of a mob. */
+	private static int[] area(Shape.Quad quad, Picture picture) {
+		int x = Math.max(0, quad.x()), y = Math.max(0, quad.y());
+		return new int[] {x, y, Math.min(quad.width(), picture.width() - x), Math.min(quad.height(), picture.height() - y)};
 	}
 
 	private void setColor(int color) {
